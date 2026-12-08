@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      1.7
+// @version      1.8
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
@@ -16,7 +16,7 @@
   'use strict';
   // Các số này chỉnh trong menu Violentmonkey > "Cài đặt tốc độ tua", không cần sửa code
   const FIELDS = [
-    ['slow', 'Tua chậm: vuốt hết bề ngang được (giây)', 60, 5, 600],
+    ['slow', 'Tua chậm: vuốt hết bề ngang được (giây)', 60, 1, 36000],
     ['step', 'Tua nhanh: mỗi nấc bằng (% độ dài video)', 10, 1, 50],
     ['notch', 'Tua nhanh: mỗi nấc cần kéo (% bề ngang màn hình)', 10, 3, 50],
     ['half', 'Vuốt nửa màn hình trong bao nhiêu giây là "nhanh"', 0.5, 0.1, 3],
@@ -69,15 +69,26 @@
     btn('close', 'Đóng', closePanel);
     btn('reset', 'Mặc định', () => { for (const [key, , def] of FIELDS) { inputs[key].value = def; save(key); } });
     for (const [key, label, , lo, hi] of FIELDS) {
-      el('div', 'margin:10px 0 4px', label, card);
+      el('div', 'margin:10px 0 4px', label + ' [' + lo + ' – ' + hi + ']', card);
       const i = el('input', 'width:100%;box-sizing:border-box;font-size:18px;padding:8px;' +
         'border:1px solid #888;border-radius:6px;background:#fff;color:#111', '', card);
-      i.type = 'number'; i.step = 'any'; i.min = lo; i.max = hi; i.value = now[key];
+      // ô chữ + bàn phím số: ô type=number trên điện thoại hay nuốt số và dấu phẩy
+      i.type = 'text'; i.inputMode = 'decimal'; i.value = now[key];
       inputs[key] = i;
       i.addEventListener('input', () => save(key));
-      i.addEventListener('keydown', e => { if (e.key === 'Enter') i.blur(); }); // Enter thì cất bàn phím
+      i.addEventListener('change', () => { i.value = cfg()[key]; }); // hiện đúng số đang dùng
     }
     document.documentElement.appendChild(panel);
+  }
+
+  // Nhiều trang phim bắt phím số làm phím tắt: chặn lại khi đang gõ trong bảng cài đặt
+  for (const type of ['keydown', 'keypress', 'keyup']) {
+    addEventListener(type, e => {
+      if (!panel || e.target !== panel) return;
+      e.stopImmediatePropagation();
+      const i = e.composedPath()[0];
+      if (type === 'keydown' && e.key === 'Enter' && i.blur) i.blur(); // Enter thì cất bàn phím
+    }, true);
   }
 
   if (window.self === window.top) GM_registerMenuCommand('Cài đặt tốc độ tua', openPanel);
