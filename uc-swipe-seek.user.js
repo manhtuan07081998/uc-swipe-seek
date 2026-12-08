@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      1.9
+// @version      2.0
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
-// @description  Vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
+// @description  Chạm 2 lần để dừng/phát; vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
 // @match        *://*/*
 // @run-at       document-start
 // @grant        GM_getValue
@@ -137,7 +137,7 @@
     if (t.clientX < EDGE || t.clientX > innerWidth - EDGE || t.clientY < EDGE) return;
     const v = videoAt(t.clientX, t.clientY);
     if (!v || !isBig(v)) return;
-    g = { v, c: cfg(), x: t.clientX, y: t.clientY, start: v.currentTime, target: v.currentTime, active: false,
+    g = { v, paused: v.paused, c: cfg(), x: t.clientX, y: t.clientY, start: v.currentTime, target: v.currentTime, active: false,
           lx: t.clientX, lt: e.timeStamp, speed: null, t0: e.timeStamp, dx: 0, n: 0, fast: false,
           mode: null, vol: v.muted ? 0 : v.volume, bright: Number(v.dataset.ucBright || 1) };
   }, { capture: true, passive: true });
@@ -208,7 +208,28 @@
     if (document.fullscreenElement === g.v) g.v.currentTime = g.target;
   }
 
+  let lastTap = null;
+
+  // Chạm 2 lần: dừng / phát
+  function tap(e) {
+    const onButton = e.target.closest && e.target.closest('button,a,input,select,[role=button],[role=slider]');
+    if (onButton || e.timeStamp - g.t0 > 300) { lastTap = null; return; }
+    const last = lastTap;
+    if (!last || last.v !== g.v || e.timeStamp - last.t > 350 || Math.hypot(g.x - last.x, g.y - last.y) > 60) {
+      lastTap = { v: g.v, t: e.timeStamp, x: g.x, y: g.y, paused: g.paused };
+      return;
+    }
+    lastTap = null;
+    e.stopImmediatePropagation();
+    if (e.cancelable) e.preventDefault();
+    // lấy trạng thái trước cú chạm đầu, phòng khi trình phát đã tự dừng/phát ở cú đó
+    if (last.paused) g.v.play().catch(() => {}); else g.v.pause();
+    show(last.paused ? '▶ Phát' : '⏸ Tạm dừng');
+    setTimeout(hide, 600);
+  }
+
   function end(e) {
+    if (g && !g.active && e.type === 'touchend') { tap(e); g = null; return; }
     if (g && g.active) {
       if (e.type === 'touchend' && g.mode === 'seek') {
         // cú giật rất ngắn có thể chưa đủ mẫu: xét thêm tốc độ trung bình cả lần vuốt
