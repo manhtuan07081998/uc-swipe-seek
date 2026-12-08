@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      2.0
+// @version      2.1
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
-// @description  Chạm 2 lần để dừng/phát; vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
+// @description  Nhấn giữ chạy nhanh; chạm 2 lần dừng/phát; vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
 // @match        *://*/*
 // @run-at       document-start
 // @grant        GM_getValue
@@ -20,6 +20,7 @@
     ['step', 'Tua nhanh: mỗi nấc bằng (% độ dài video)', 10, 1, 50],
     ['notch', 'Tua nhanh: mỗi nấc cần kéo (% bề ngang màn hình)', 10, 3, 50],
     ['half', 'Vuốt nửa màn hình trong bao nhiêu giây là "nhanh"', 0.5, 0.1, 3],
+    ['rate', 'Nhấn giữ video: tốc độ phát (lần)', 2, 1.25, 4],
   ];
   function cfg() {
     const c = {};
@@ -78,7 +79,11 @@
       i.addEventListener('input', () => save(key));
       i.addEventListener('change', () => { i.value = cfg()[key]; }); // hiện đúng số đang dùng
     }
-    document.documentElement.appendChild(panel);
+    // không cho trình phát của trang nhận cú chạm trong bảng
+    for (const type of ['click', 'dblclick', 'touchstart', 'touchend']) panel.addEventListener(type, e => e.stopPropagation());
+    // nếu chính thẻ <video> đang fullscreen thì phải thoát ra mới hiện được bảng
+    if (document.fullscreenElement && document.fullscreenElement.tagName === 'VIDEO') document.exitFullscreen();
+    host().appendChild(panel);
   }
 
   // Nhiều trang phim bắt phím số làm phím tắt: chặn lại khi đang gõ trong bảng cài đặt
@@ -114,8 +119,40 @@
     return innerWidth > innerHeight && v.getBoundingClientRect().width >= innerWidth * 0.9;
   }
 
+  // nơi gắn lớp phủ: khi fullscreen chỉ phần tử con của khung fullscreen mới hiện
+  function host() {
+    const f = document.fullscreenElement;
+    return f && f.tagName !== 'VIDEO' && f.tagName !== 'IFRAME' ? f : document.documentElement;
+  }
+
+  // đang xem toàn màn hình (kể cả trình phát nằm trong iframe được phóng to)
+  const isFull = () => !!document.fullscreenElement ||
+    (window.self !== window.top && innerWidth >= screen.width * 0.9 && innerHeight >= screen.height * 0.7);
+
+  let gear = null, gearTimer = 0;
+  const hideGear = () => { if (gear) gear.remove(); };
+
+  function showGear(v) {
+    if (document.fullscreenElement === v) return;
+    if (!gear) {
+      gear = document.createElement('button');
+      gear.id = 'uc-seek-gear';
+      gear.textContent = '⚙';
+      gear.style.cssText = 'position:fixed;z-index:2147483647;width:40px;height:40px;margin:0;padding:0;border:0;' +
+        'border-radius:20px;background:rgba(0,0,0,.55);color:#fff;font:22px/40px sans-serif';
+      gear.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); hideGear(); openPanel(); });
+    }
+    const r = v.getBoundingClientRect(); // đặt ở mép trái, tránh các nút của trình phát
+    gear.style.left = Math.max(0, r.left) + 8 + 'px';
+    gear.style.top = Math.max(0, r.top + r.height * 0.28 - 20) + 'px';
+    host().appendChild(gear);
+    clearTimeout(gearTimer);
+    gearTimer = setTimeout(hideGear, 3000);
+  }
+  addEventListener('scroll', hideGear, true);
+
   function show(text) {
-    const host = document.fullscreenElement || document.documentElement;
+    const parent = host();
     if (!box) {
       box = document.createElement('div');
       box.id = 'uc-seek-box';
@@ -123,43 +160,75 @@
         'background:rgba(0,0,0,.75);color:#fff;font:600 18px sans-serif;padding:10px 18px;' +
         'border-radius:10px;z-index:2147483647;pointer-events:none;white-space:nowrap;text-align:center';
     }
-    if (box.parentNode !== host) host.appendChild(box);
+    if (box.parentNode !== parent) parent.appendChild(box);
     box.textContent = text;
     box.style.display = 'block';
   }
 
   const hide = () => { if (box) box.style.display = 'none'; };
 
-  addEventListener('touchstart', e => {
+  let holdTimer = 0;
+
+  // kết thúc / huỷ cử chỉ, trả lại tốc độ phát nếu đang nhấn giữ
+  function drop() {
+    clearTimeout(holdTimer);
+    if (g && g.mode === 'hold') g.v.playbackRate = g.rate;
     g = null;
+    hide();
+  }
+
+  function hold() {
+    if (!g || g.active || g.v.paused) return;
+    g.mode = 'hold';
+    g.active = true;
+    g.rate = g.v.playbackRate;
+    g.v.playbackRate = g.c.rate;
+    show('⏩ ' + g.c.rate + 'x');
+  }
+
+  // nhấn giữ trên video thì không hiện menu của Firefox
+  addEventListener('contextmenu', e => { if (g) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
+
+  addEventListener('touchstart', e => {
+    drop();
+    if (gear && e.target === gear) return;
     if (panel || e.touches.length !== 1) return;
     const t = e.touches[0];
     if (t.clientX < EDGE || t.clientX > innerWidth - EDGE || t.clientY < EDGE) return;
     const v = videoAt(t.clientX, t.clientY);
-    if (!v || !isBig(v)) return;
-    g = { v, paused: v.paused, c: cfg(), x: t.clientX, y: t.clientY, start: v.currentTime, target: v.currentTime, active: false,
+    // bỏ qua video nhỏ (ảnh xem trước, quảng cáo góc màn hình)
+    if (!v || v.getBoundingClientRect().width < innerWidth * 0.5) return;
+    showGear(v);
+    g = { v, big: isBig(v), paused: v.paused, c: cfg(), x: t.clientX, y: t.clientY, start: v.currentTime, target: v.currentTime, active: false,
           lx: t.clientX, lt: e.timeStamp, speed: null, t0: e.timeStamp, dx: 0, n: 0, fast: false,
           mode: null, vol: v.muted ? 0 : v.volume, bright: Number(v.dataset.ucBright || 1) };
+    holdTimer = setTimeout(hold, 500);
   }, { capture: true, passive: true });
 
   addEventListener('touchmove', e => {
     if (!g) return;
-    if (e.touches.length !== 1) { g = null; hide(); return; }
+    if (e.touches.length !== 1) { drop(); return; }
     const dx = e.touches[0].clientX - g.x, dy = e.touches[0].clientY - g.y;
     if (!g.active) {
-      if (Math.max(Math.abs(dx), Math.abs(dy)) < THRESHOLD) return;
+      if (Math.max(Math.abs(dx), Math.abs(dy)) < THRESHOLD) {
+        // giữ cử chỉ ngang lại sớm, kẻo trình duyệt coi là cuộn trang
+        if (Math.abs(dx) > Math.abs(dy) * 1.5 && e.cancelable) e.preventDefault();
+        return;
+      }
+      clearTimeout(holdTimer);
       if (Math.abs(dx) > Math.abs(dy)) {
-        if (!isFinite(g.v.duration)) { g = null; return; } // livestream không tua
+        if (!isFinite(g.v.duration)) { drop(); return; } // livestream không tua
         g.mode = 'seek';
       } else {
         // vuốt dọc chỉ khi toàn màn hình, để không phá cuộn trang
-        if (!document.fullscreenElement && window.self === window.top) { g = null; return; }
+        if (!isFull()) { drop(); return; }
         g.mode = g.x < innerWidth / 2 ? 'bright' : 'vol';
       }
       g.active = true;
     }
     e.preventDefault();
     e.stopImmediatePropagation();
+    if (g.mode === 'hold') return;
     if (g.mode !== 'seek') {
       const delta = -dy / innerHeight * 1.2; // vuốt lên là tăng
       if (g.mode === 'vol') {
@@ -212,6 +281,7 @@
 
   // Chạm 2 lần: dừng / phát
   function tap(e) {
+    if (!g.big) return;
     const onButton = e.target.closest && e.target.closest('button,a,input,select,[role=button],[role=slider]');
     if (onButton || e.timeStamp - g.t0 > 300) { lastTap = null; return; }
     const last = lastTap;
@@ -229,7 +299,7 @@
   }
 
   function end(e) {
-    if (g && !g.active && e.type === 'touchend') { tap(e); g = null; return; }
+    if (g && !g.active && e.type === 'touchend') { clearTimeout(holdTimer); tap(e); g = null; return; }
     if (g && g.active) {
       if (e.type === 'touchend' && g.mode === 'seek') {
         // cú giật rất ngắn có thể chưa đủ mẫu: xét thêm tốc độ trung bình cả lần vuốt
@@ -240,8 +310,7 @@
       e.stopImmediatePropagation();
       if (e.cancelable) e.preventDefault();
     }
-    g = null;
-    hide();
+    drop();
   }
   addEventListener('touchend', end, { capture: true, passive: false });
   addEventListener('touchcancel', end, { capture: true, passive: false });
