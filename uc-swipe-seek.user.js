@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      1.8
+// @version      1.9
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
@@ -168,10 +168,10 @@
         g.v.volume = vol;
         show('🔊 Âm lượng ' + Math.round(vol * 100) + '%');
       } else {
-        const b = Math.min(2, Math.max(0.2, g.bright + delta));
+        const b = Math.min(1, Math.max(0.2, g.bright + delta)) // tối đa 100% = hình gốc, cao hơn bị loá;
         g.v.dataset.ucBright = b;
-        g.v.style.filter = 'brightness(' + b.toFixed(2) + ')';
-        show('☀ Độ sáng ' + Math.round(b * 100) + '%');
+        g.v.style.filter = b < 1 ? 'brightness(' + b.toFixed(2) + ')' : '';
+        show('☀ Độ sáng video ' + Math.round(b * 100) + '%');
       }
       return;
     }
