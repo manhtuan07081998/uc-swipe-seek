@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      2.3
+// @version      2.4
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
@@ -136,7 +136,7 @@
   const mine = () => { ownPause = Date.now(); };
   addEventListener('pause', e => {
     const v = e.target;
-    if (v !== tapV || v.ended || Date.now() - tapT > 700 || Date.now() - ownPause < 1000) return;
+    if (v !== tapV || v.ended || Date.now() - tapT > 800 || Date.now() - ownPause < 1000) return;
     tapV = null;
     v.play().catch(() => {});
   }, true);
@@ -215,6 +215,13 @@
   // nhấn giữ trên video thì không hiện menu của Firefox
   addEventListener('contextmenu', e => { if (g) { e.preventDefault(); e.stopImmediatePropagation(); } }, true);
 
+  // pointerdown đến trước touchstart: đánh dấu sớm cho các trình phát dừng ngay lúc chạm xuống
+  addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' || e.target === gear || e.target === pbtn || !cfg().guard) return;
+    const v = videoAt(e.clientX, e.clientY);
+    if (v && !v.paused && v.getBoundingClientRect().width >= innerWidth * 0.5) { tapV = v; tapT = Date.now(); }
+  }, { capture: true, passive: true });
+
   addEventListener('touchstart', e => {
     drop();
     if (e.target === gear || e.target === pbtn) return;
@@ -229,6 +236,7 @@
           lx: t.clientX, lt: e.timeStamp, speed: null, t0: e.timeStamp, dx: 0, n: 0, fast: false,
           mode: null, vol: v.muted ? 0 : v.volume, bright: Number(v.dataset.ucBright || 1) };
     holdTimer = setTimeout(hold, 500);
+    if (g.c.guard && !g.paused) { tapV = v; tapT = Date.now(); } // trình phát có thể dừng ngay lúc chạm xuống
   }, { capture: true, passive: true });
 
   addEventListener('touchmove', e => {
