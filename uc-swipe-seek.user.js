@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      2.1
+// @version      2.2
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
-// @description  Nhấn giữ chạy nhanh; chạm 2 lần dừng/phát; vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
+// @description  Nút dừng/phát trên video; nhấn giữ chạy nhanh; vuốt ngang để tua; vuốt dọc nửa trái chỉnh sáng, nửa phải chỉnh âm lượng
 // @match        *://*/*
 // @run-at       document-start
 // @grant        GM_getValue
@@ -21,6 +21,7 @@
     ['notch', 'Tua nhanh: mỗi nấc cần kéo (% bề ngang màn hình)', 10, 3, 50],
     ['half', 'Vuốt nửa màn hình trong bao nhiêu giây là "nhanh"', 0.5, 0.1, 3],
     ['rate', 'Nhấn giữ video: tốc độ phát (lần)', 2, 1.25, 4],
+    ['dbl', 'Chạm 2 lần vào video để dừng/phát (1 = bật, 0 = tắt)', 0, 0, 1],
   ];
   function cfg() {
     const c = {};
@@ -65,7 +66,7 @@
     const inputs = {}, now = cfg();
     const save = key => {
       const n = Number(inputs[key].value.replace(',', '.'));
-      if (inputs[key].value && n > 0) GM_setValue(key, n);
+      if (inputs[key].value && n >= 0 && isFinite(n)) GM_setValue(key, n);
     };
     btn('close', 'Đóng', closePanel);
     btn('reset', 'Mặc định', () => { for (const [key, , def] of FIELDS) { inputs[key].value = def; save(key); } });
@@ -129,23 +130,36 @@
   const isFull = () => !!document.fullscreenElement ||
     (window.self !== window.top && innerWidth >= screen.width * 0.9 && innerHeight >= screen.height * 0.7);
 
-  let gear = null, gearTimer = 0;
-  const hideGear = () => { if (gear) gear.remove(); };
+  let gear = null, pbtn = null, gearTimer = 0, curV = null;
+  const hideGear = () => { if (gear) gear.remove(); if (pbtn && !(curV && curV.paused)) pbtn.remove(); };
+
+  function mkBtn(id, onTap) {
+    const b = document.createElement('button');
+    b.id = id;
+    b.style.cssText = 'position:fixed;z-index:2147483647;width:44px;height:44px;margin:0;padding:0;border:0;' +
+      'border-radius:22px;background:rgba(0,0,0,.55);color:#fff;font:22px/44px sans-serif';
+    b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); onTap(); });
+    return b;
+  }
+
+  function syncPause() { if (pbtn && curV) pbtn.textContent = curV.paused ? '▶' : '⏸'; }
 
   function showGear(v) {
-    if (document.fullscreenElement === v) return;
-    if (!gear) {
-      gear = document.createElement('button');
-      gear.id = 'uc-seek-gear';
-      gear.textContent = '⚙';
-      gear.style.cssText = 'position:fixed;z-index:2147483647;width:40px;height:40px;margin:0;padding:0;border:0;' +
-        'border-radius:20px;background:rgba(0,0,0,.55);color:#fff;font:22px/40px sans-serif';
-      gear.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); hideGear(); openPanel(); });
-    }
+    curV = v;
+    if (!gear) gear = mkBtn('uc-seek-gear', () => { hideGear(); openPanel(); });
+    gear.textContent = '⚙';
+    if (!pbtn) pbtn = mkBtn('uc-seek-pause', () => {
+      if (curV.paused) curV.play().catch(() => {}); else curV.pause();
+      setTimeout(syncPause, 50);
+      clearTimeout(gearTimer);
+      gearTimer = setTimeout(hideGear, 3000);
+    });
     const r = v.getBoundingClientRect(); // đặt ở mép trái, tránh các nút của trình phát
-    gear.style.left = Math.max(0, r.left) + 8 + 'px';
-    gear.style.top = Math.max(0, r.top + r.height * 0.28 - 20) + 'px';
-    host().appendChild(gear);
+    const left = Math.max(0, r.left) + 8 + 'px', top = Math.max(0, r.top + r.height * 0.28 - 22);
+    const place = (b, y) => { b.style.left = left; b.style.top = y + 'px'; host().appendChild(b); };
+    syncPause();
+    place(pbtn, top);
+    if (document.fullscreenElement !== v) place(gear, top + 52);
     clearTimeout(gearTimer);
     gearTimer = setTimeout(hideGear, 3000);
   }
@@ -191,7 +205,7 @@
 
   addEventListener('touchstart', e => {
     drop();
-    if (gear && e.target === gear) return;
+    if (e.target === gear || e.target === pbtn) return;
     if (panel || e.touches.length !== 1) return;
     const t = e.touches[0];
     if (t.clientX < EDGE || t.clientX > innerWidth - EDGE || t.clientY < EDGE) return;
@@ -281,7 +295,7 @@
 
   // Chạm 2 lần: dừng / phát
   function tap(e) {
-    if (!g.big) return;
+    if (!g.big || !g.c.dbl) return;
     const onButton = e.target.closest && e.target.closest('button,a,input,select,[role=button],[role=slider]');
     if (onButton || e.timeStamp - g.t0 > 300) { lastTap = null; return; }
     const last = lastTap;
