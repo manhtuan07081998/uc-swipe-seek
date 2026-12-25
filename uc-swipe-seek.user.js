@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Vuốt tua video kiểu UC
 // @namespace    tuan.uc.seek
-// @version      2.2
+// @version      2.3
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/uc-swipe-seek.user.js
@@ -21,6 +21,7 @@
     ['notch', 'Tua nhanh: mỗi nấc cần kéo (% bề ngang màn hình)', 10, 3, 50],
     ['half', 'Vuốt nửa màn hình trong bao nhiêu giây là "nhanh"', 0.5, 0.1, 3],
     ['rate', 'Nhấn giữ video: tốc độ phát (lần)', 2, 1.25, 4],
+    ['guard', 'Chạm nhầm vào video không làm dừng, chỉ nút ⏸ mới dừng (1 = bật, 0 = tắt)', 1, 0, 1],
     ['dbl', 'Chạm 2 lần vào video để dừng/phát (1 = bật, 0 = tắt)', 0, 0, 1],
   ];
   function cfg() {
@@ -130,6 +131,16 @@
   const isFull = () => !!document.fullscreenElement ||
     (window.self !== window.top && innerWidth >= screen.width * 0.9 && innerHeight >= screen.height * 0.7);
 
+  // Chống dừng nhầm: video đang phát, người dùng chỉ chạm vào video mà nó dừng ngay thì cho chạy tiếp
+  let ownPause = 0, tapV = null, tapT = 0;
+  const mine = () => { ownPause = Date.now(); };
+  addEventListener('pause', e => {
+    const v = e.target;
+    if (v !== tapV || v.ended || Date.now() - tapT > 700 || Date.now() - ownPause < 1000) return;
+    tapV = null;
+    v.play().catch(() => {});
+  }, true);
+
   let gear = null, pbtn = null, gearTimer = 0, curV = null;
   const hideGear = () => { if (gear) gear.remove(); if (pbtn && !(curV && curV.paused)) pbtn.remove(); };
 
@@ -149,6 +160,7 @@
     if (!gear) gear = mkBtn('uc-seek-gear', () => { hideGear(); openPanel(); });
     gear.textContent = '⚙';
     if (!pbtn) pbtn = mkBtn('uc-seek-pause', () => {
+      mine();
       if (curV.paused) curV.play().catch(() => {}); else curV.pause();
       setTimeout(syncPause, 50);
       clearTimeout(gearTimer);
@@ -307,13 +319,18 @@
     e.stopImmediatePropagation();
     if (e.cancelable) e.preventDefault();
     // lấy trạng thái trước cú chạm đầu, phòng khi trình phát đã tự dừng/phát ở cú đó
+    mine();
     if (last.paused) g.v.play().catch(() => {}); else g.v.pause();
     show(last.paused ? '▶ Phát' : '⏸ Tạm dừng');
     setTimeout(hide, 600);
   }
 
   function end(e) {
-    if (g && !g.active && e.type === 'touchend') { clearTimeout(holdTimer); tap(e); g = null; return; }
+    if (g && !g.active && e.type === 'touchend') {
+      clearTimeout(holdTimer);
+      if (g.c.guard && !g.paused) { tapV = g.v; tapT = Date.now(); }
+      tap(e); g = null; return;
+    }
     if (g && g.active) {
       if (e.type === 'touchend' && g.mode === 'seek') {
         // cú giật rất ngắn có thể chưa đủ mẫu: xét thêm tốc độ trung bình cả lần vuốt
