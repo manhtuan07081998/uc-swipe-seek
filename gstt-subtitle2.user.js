@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
-// @version      0.5.1
+// @version      0.6
 // @description  Bản độc lập: nút CC cố định bên phải video, chọn chữ Việt / song ngữ / gốc, lưu file .srt. Dùng chung server GSTT nhưng có cài đặt riêng
 // @match        *://*/*
 // @run-at       document-idle
@@ -218,8 +218,9 @@
       if (recorder.state === 'recording') recorder.stop();
     };
     const abort = () => { cancelled = true; finish(); };
+    let stage = 'mở luồng';
     const errorLabel = e => ['SecurityError','NotAllowedError'].includes(e?.name)
-      ? 'A4 · Trình duyệt từ chối thu tiếng từ nguồn này.'
+      ? 'A4 · Firefox từ chối '+stage+' ('+e.name+'). Bấm CC → Gửi qua Firefox hoặc Chọn tệp.'
       : 'A5 · Không mở được luồng tiếng ('+(e?.name || 'lỗi trình duyệt')+').';
     // Create the stream inside the trusted click. Firefox may add/unmute tracks later.
     try { stream = captureStream.call(v); }
@@ -242,6 +243,7 @@
           timer=setTimeout(ready,100);
           return;
         }
+        stage='khởi tạo ghi âm';
         const audio=new MediaStream([track]);
         let last;
         for (const mimeType of ['audio/ogg;codecs=opus','audio/webm;codecs=opus','audio/ogg','audio/webm','']) {
@@ -258,6 +260,7 @@
           }
         }
         if (!recorder) return fail('A8 · Không ghi được Ogg/WebM ('+(last?.name || 'thiếu bộ mã hóa')+').');
+        stage='ghi âm';
         start=v.currentTime;
         v.addEventListener('waiting',abort);
         recorder.ondataavailable=e=>{ if(e.data.size) pieces.push(e.data); };
@@ -279,7 +282,81 @@
     ready();
   }
 
-  async function make(v, src, refresh = false, clip = null) {
+  // Read only a user-selected file or a CORS-readable media URL. Never use
+  // GM_xmlhttpRequest for the source, and never send the GSTT key to that URL.
+  async function uploadMedia(v, input, token, current, c) {
+    const limit = 4 * 1024 ** 3, chunk = 1024 ** 2;
+    const controller = new AbortController();
+    token.cancel = () => { controller.abort(); reader?.cancel().catch(()=>{}); };
+    let reader, session, sent=0, total=0, completed=false;
+    const check = () => {
+      if (!current() || controller.signal.aborted) throw new Error('Đã hủy');
+    };
+    try {
+      if (!(await api('GET','/ping')).upload) throw new Error('Cần server GSTT 0.6');
+      check();
+      if (typeof input === 'string') {
+        if (v.mediaKeys || !/^https?:/i.test(input)) throw new Error('Không hỗ trợ nguồn này.');
+        let response;
+        try {
+          response = await fetch(input,{mode:'cors', credentials:'omit', referrerPolicy:'no-referrer', signal:controller.signal});
+        } catch {
+          check();
+          throw new Error('Firefox không đọc được URL. Chọn tệp có sẵn trên thiết bị.');
+        }
+        if (response.status!==200 || !response.body || /html|mpegurl|json|text\//i.test(response.headers.get('content-type')||'')) {
+          await response.body?.cancel();
+          throw new Error('Không có tệp đầy đủ từ URL này. Hãy chọn tệp có sẵn.');
+        }
+        reader=response.body.getReader();
+        if (!response.headers.get('content-encoding')) total=Number(response.headers.get('content-length'))||0;
+      } else {
+        total=input.size;
+        if (!total) throw new Error('Tệp trống');
+        reader=input.stream().getReader();
+      }
+      if (total>limit) throw new Error('Tệp vượt 4 GiB.');
+      check();
+      session=(await api('POST','/upload/start',{})).token;
+      const buffer=new Uint8Array(chunk);
+      let used=0;
+      async function send() {
+        check();
+        if (sent+used>limit) throw new Error('Tệp vượt 4 GiB.');
+        const ack=await api('POST','/upload/'+session+'?offset='+sent,new Blob([buffer.subarray(0,used)]));
+        sent+=used; used=0;
+        if (ack.offset!==sent) throw new Error('Sai số byte đã gửi');
+        toast('Đã gửi '+(total ? Math.floor(sent*100/total)+'%' : (sent/chunk).toFixed(1)+' MiB')+' · CC để hủy',0);
+      }
+      while(true){
+        check();
+        const {done,value}=await reader.read();
+        if(done) break;
+        for(let i=0;i<value.length;){
+          const n=Math.min(chunk-used,value.length-i);
+          buffer.set(value.subarray(i,i+n),used);
+          i+=n; used+=n;
+          if(used===chunk) await send();
+        }
+      }
+      if(used) await send();
+      check();
+      if(!sent || (total && sent!==total)) throw new Error('Tệp không đầy đủ');
+      const job=await api('POST','/job',{upload:session,size:sent,lang:c.lang,target:c.target,position:v.currentTime});
+      completed=true;
+      if(controller.signal.aborted || !current()) {
+        await api('POST','/cancel/'+job.id,{}).catch(()=>{});
+        throw new Error('Đã hủy');
+      }
+      return job;
+    } finally {
+      token.cancel=null;
+      if (reader) await reader.cancel().catch(()=>{});
+      if (session && !completed) await api('POST','/upload/'+session+'?cancel',{}).catch(()=>{});
+    }
+  }
+
+  async function make(v, src, refresh = false, clip = null, input = null) {
     const c = cfg();
     if (active.get(v)?.busy) return;
     const token = { busy: true, source: source(v), src };
@@ -291,7 +368,7 @@
     v.addEventListener('seeked',seek);
     toast('Đang gửi tới server…', 0);
     try {
-      let j = clip ? await api('POST','/audio?lang='+encodeURIComponent(c.lang)+'&target='+encodeURIComponent(c.target),clip.blob) : await api('POST', '/job', { url: src, refresh, position: v.currentTime, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
+      let j = input ? await uploadMedia(v,input,token,current,c) : clip ? await api('POST','/audio?lang='+encodeURIComponent(c.lang)+'&target='+encodeURIComponent(c.target),clip.blob) : await api('POST', '/job', { url: src, refresh, position: v.currentTime, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
       const id = token.id = j.id;
       let shown = 0;
       while (j.status !== 'done') {
@@ -325,7 +402,7 @@
       if (!current()) return;
       if (src && e.message!=='Đã hủy') {
         token.failed = true;
-        toast(e.message+' Bấm CC để chọn lại hoặc lấy tiếng.',5500);
+        toast(e.message+' Bấm CC để chọn cách khác.',6000);
       } else toast(e.message,5000);
     } finally { token.busy = false; token.id = null; v.removeEventListener('seeked',seek); }
   }
@@ -367,6 +444,12 @@
       return;
     }
     const job = active.get(v);
+    if (job?.cancel) {
+      openPanel('Đang gửi tệp',(card,mk)=>{
+        mk('button','width:100%;padding:12px;font-size:16px','Hủy gửi tệp',card).onclick=()=>{job.cancel?.();closePanel();};
+      });
+      return;
+    }
     if (job && job.id) {
       openPanel('Đang tạo phụ đề', (card, mk) => {
         if (CUES.has(v)) {
@@ -385,7 +468,26 @@
   function choose(v) {
     const list = candidates(v);
     openPanel('Chọn nguồn video để tạo phụ đề', (card, mk) => {
-      mk('div','font-size:14px;margin:8px 0','Nếu URL lỗi, phát ở tốc độ 1× rồi lấy tối đa 45 giây âm thanh từ video. Gửi tới GSTT để nhận dạng. Nếu bật dịch, văn bản được gửi tới Google.',card);
+      mk('div','font-size:14px;margin:8px 0','A4 hoặc 10054? Gửi toàn bộ tệp tới GSTT qua mạng riêng (tối đa 4 GiB). Nếu bật dịch, Google nhận văn bản.',card);
+      const style='width:100%;font-size:16px;padding:12px;margin:4px 0;background:#e0f2ec;color:#111;border:0;border-radius:8px';
+      const last=active.get(v);
+      const direct=[last?.failed && last.src,source(v),...list].find(u=>u && /^https?:/i.test(u) && !/\.(m3u8|mpd)([?#]|$)/i.test(u));
+      if (direct && !v.mediaKeys) {
+        mk('button',style,'Gửi qua Firefox · '+short(direct),card).onclick=e=>{
+          if (!e.isTrusted) return;
+          closePanel();make(v,null,false,null,direct);
+        };
+      }
+      mk('button',style,'Chọn tệp âm thanh hoặc video',card).onclick=e=>{
+        if (!e.isTrusted) return;
+        const file=document.createElement('input');
+        file.type='file';file.accept='.mp4,.m4a,.mov,.webm,.mkv,.mp3,.ogg,.opus,.wav';
+        const before=source(v);
+        file.onchange=()=>{
+          if(file.files[0] && before===source(v)){closePanel();make(v,null,false,null,file.files[0]);}
+        };
+        file.click();
+      };
       const captureBtn=mk('button','width:100%;font-size:16px;padding:12px;background:#d6efff;color:#111;border:0;border-radius:8px','Lấy tiếng video đang phát',card);
       captureBtn.onclick=e=>{if(e.isTrusted){closePanel();capture(v);}};
       mk('div','margin:10px 0;font-size:14px',list.length?'Hoặc xử lý toàn bộ từ URL':'Chưa tìm thấy URL video.',card);
@@ -419,7 +521,7 @@
     cur = v;
     const a = active.get(v);
     if (a && a.source !== source(v)) {
-      closePanel(); active.delete(v); CUES.delete(v); offsets.delete(v);
+      a.cancel?.(); closePanel(); active.delete(v); CUES.delete(v); offsets.delete(v);
       const t = trackOf(v);
       if (t) t.mode = 'disabled';
       toast('Video đã thay đổi', 1600);
