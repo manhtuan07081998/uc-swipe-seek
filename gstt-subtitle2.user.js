@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
-// @version      0.4
+// @version      0.5
 // @description  Bản độc lập: nút CC cố định bên phải video, chọn chữ Việt / song ngữ / gốc, lưu file .srt. Dùng chung server GSTT nhưng có cài đặt riêng
 // @match        *://*/*
 // @run-at       document-idle
@@ -97,7 +97,7 @@
       if (!c.server || !c.key) return rej(new Error('Chưa cài địa chỉ server và khoá'));
       GM_xmlhttpRequest({
         method, url: c.server.replace(/\/$/, '') + path,
-        headers: { 'X-Key': c.key, 'Content-Type': 'application/json' }, data: body ? JSON.stringify(body) : undefined, timeout: 30000,
+        headers: { 'X-Key': c.key, 'Content-Type': body instanceof Blob ? 'application/octet-stream' : 'application/json' }, data: body instanceof Blob ? body : body ? JSON.stringify(body) : undefined, timeout: 30000,
         onload: r => {
           let j = null; try { j = JSON.parse(r.responseText); } catch (e) { /* bỏ qua */ }
           if (r.status >= 200 && r.status < 300) res(j); else rej(new Error((j && j.error) || 'Lỗi ' + r.status));
@@ -116,7 +116,7 @@
     for (const n of v.querySelectorAll('source[src]')) add(n.src);
     const res = performance.getEntriesByType('resource').map(e => e.name).reverse();
     for (const u of res) if (/\.m3u8(\?|#|$)/i.test(u)) add(u);
-    for (const u of res) if (/\.(mp4|webm|m4v|mkv)(\?|#|$)/i.test(u)) add(u);
+    for (const u of res) if (/\.(m4a|aac|mp3|opus|ogg|mp4|webm|m4v|mkv)(\?|#|$)/i.test(u)) add(u);
     return list.slice(0, 16);
   }
   const short = u => { try { const x = new URL(u); return x.host + x.pathname.slice(-40); } catch (e) { return u.slice(-50); } };
@@ -185,19 +185,67 @@
   const LABEL = { queued: 'Đang chờ tới lượt…', downloading: 'Đang tải âm thanh…', transcribing: 'Nhận dạng giọng nói', translating: 'Đang dịch' };
   const active = new WeakMap();
   const source = v => v.currentSrc || v.src || '';
-  async function make(v, src, refresh = false) {
+  // Explicit, user-initiated capture of the playing element only. No microphone.
+  const recordings = new WeakMap();
+  function capture(v) {
+    if (recordings.has(v) || active.get(v)?.busy) return;
+    if (v.paused || v.readyState < 2 || v.playbackRate !== 1) {
+      toast('Phát video ở tốc độ 1× trước khi lấy tiếng.', 4000); return;
+    }
+    const start = v.currentTime, original = source(v);
+    let stream, recorder, timer, cancelled = false;
+    const pieces = [];
+    const cleanup = () => {
+      clearTimeout(timer);
+      recordings.delete(v);
+      for (const name of ['seeking','ratechange','emptied','waiting']) v.removeEventListener(name,abort);
+      for (const name of ['pause','ended']) v.removeEventListener(name,finish);
+      stream?.getTracks().forEach(t=>t.stop());
+    };
+    const finish = () => { if (recorder?.state === 'recording') recorder.stop(); };
+    const abort = () => { cancelled = true; finish(); };
+    try {
+      const type = ['audio/ogg;codecs=opus','audio/webm;codecs=opus'].find(t=>MediaRecorder.isTypeSupported(t));
+      if (!type || v.mediaKeys) throw Error();
+      stream = (v.captureStream || v.mozCaptureStream).call(v);
+      const audio = stream.getAudioTracks().filter(t=>t.readyState==='live' && !t.muted);
+      if (!audio.length) throw Error();
+      recorder = new MediaRecorder(new MediaStream(audio),{mimeType:type,audioBitsPerSecond:64000});
+      recorder.ondataavailable = e => { if (e.data.size) pieces.push(e.data); };
+      recorder.onerror = abort;
+      recorder.onstop = () => {
+        cleanup();
+        const blob = new Blob(pieces,{type});
+        if (cancelled || source(v)!==original || v.currentTime-start<1 || blob.size<500) {
+          toast('Đoạn thu bị gián đoạn hoặc không có tiếng. Chưa gửi dữ liệu.',4000); return;
+        }
+        make(v,null,false,{blob,start});
+      };
+      recorder.start();
+      recordings.set(v,{finish,abort});
+      for (const name of ['seeking','ratechange','emptied','waiting']) v.addEventListener(name,abort);
+      for (const name of ['pause','ended']) v.addEventListener(name,finish);
+      timer=setTimeout(finish,45000);
+      toast('Đang lấy tiếng tối đa 45 giây. Bấm CC để dừng hoặc hủy.',4000);
+    } catch {
+      cleanup();
+      toast('Firefox hoặc nguồn này không cho lấy tiếng trực tiếp. Chọn nguồn khác.',5000);
+    }
+  }
+
+  async function make(v, src, refresh = false, clip = null) {
     const c = cfg();
     if (active.get(v)?.busy) return;
     const token = { busy: true, source: source(v), src };
     active.set(v, token);
     const current = () => active.get(v) === token && source(v) === token.source;
     const seek = () => {
-      if (current() && token.id) api('POST','/seek/'+token.id,{position:v.currentTime}).catch(()=>{});
+      if (!clip && current() && token.id) api('POST','/seek/'+token.id,{position:v.currentTime}).catch(()=>{});
     };
     v.addEventListener('seeked',seek);
     toast('Đang gửi tới server…', 0);
     try {
-      let j = await api('POST', '/job', { url: src, refresh, position: v.currentTime, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
+      let j = clip ? await api('POST','/audio?lang='+encodeURIComponent(c.lang)+'&target='+encodeURIComponent(c.target),clip.blob) : await api('POST', '/job', { url: src, refresh, position: v.currentTime, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
       const id = token.id = j.id;
       let shown = 0;
       while (j.status !== 'done') {
@@ -218,11 +266,21 @@
       }
       const doc = await api('GET', '/cues/' + id);
       if (!current()) return;
+      if (clip) {
+        const part=doc.cues.map(x=>({...x,s:x.s+clip.start,e:x.e+clip.start}));
+        const keep=(CUES.get(v)||[]).filter(x=>x.e<=part[0].s || x.s>=part[part.length-1].e);
+        attach(v,keep.concat(part).sort((a,b)=>a.s-b.s));
+        toast('Đã có '+part.length+' câu. Tua về giây '+Math.floor(clip.start)+' để xem.',5500);
+        return;
+      }
       attach(v, doc.cues);
       toast('Đã có phụ đề (' + doc.cues.length + ' câu)' + (j.warn ? ' - ' + j.warn : ''), 4000);
     } catch (e) {
       if (!current()) return;
-      toast('Lỗi: ' + e.message, 7000);
+      if (src && e.message!=='Đã hủy') {
+        token.failed = true;
+        toast(e.message+' Bấm CC để chọn lại hoặc lấy tiếng.',5500);
+      } else toast(e.message,5000);
     } finally { token.busy = false; token.id = null; v.removeEventListener('seeked',seek); }
   }
 
@@ -241,7 +299,7 @@
       btn('Muộn hơn 0,5 giây',()=>adjust(delay+0.5));
       btn('Đặt lại thời gian',()=>adjust(0));
       btn(active.get(v)?.busy ? 'Lưu phần đã có (.srt)' : 'Lưu file .srt', () => { closePanel(); saveSrt(v); });
-      if (!active.get(v)?.busy) btn('Tạo lại phụ đề, bỏ qua cache', () => {
+      if (active.get(v)?.src && !active.get(v)?.busy) btn('Tạo lại phụ đề, bỏ qua cache', () => {
         closePanel();
         const src = active.get(v)?.src;
         if (src) make(v,src,true);
@@ -253,6 +311,15 @@
   function onCC(v) {
     const c = cfg();
     if (!c.server || !c.key) { settings(); return; }
+    const recording=recordings.get(v);
+    if (recording) {
+      openPanel('Đang lấy tiếng video',(card,mk)=>{
+        for (const [title,action] of [['Dừng và gửi',recording.finish],['Hủy, không gửi',recording.abort]]) {
+          mk('button','width:100%;padding:12px;font-size:16px',title,card).onclick=()=>{closePanel();action();};
+        }
+      });
+      return;
+    }
     const job = active.get(v);
     if (job && job.id) {
       openPanel('Đang tạo phụ đề', (card, mk) => {
@@ -271,10 +338,11 @@
   }
   function choose(v) {
     const list = candidates(v);
-    if (!list.length) { toast('Không tìm thấy địa chỉ nguồn video (có thể trang dùng DRM hoặc nguồn ẩn)', 6000); return; }
-    if (list.length === 1) { make(v, list[0]); return; }
     openPanel('Chọn nguồn video để tạo phụ đề', (card, mk) => {
-      mk('div', 'color:#555;font-size:14px;margin-bottom:8px', 'Thường chọn dòng đầu. Nếu phụ đề không khớp thì thử nguồn khác.', card);
+      mk('div','font-size:14px;margin:8px 0','Nếu URL lỗi, phát ở tốc độ 1× rồi lấy tối đa 45 giây âm thanh từ video. Gửi tới GSTT để nhận dạng. Nếu bật dịch, văn bản được gửi tới Google.',card);
+      const captureBtn=mk('button','width:100%;font-size:16px;padding:12px;background:#d6efff;color:#111;border:0;border-radius:8px','Lấy tiếng video đang phát',card);
+      captureBtn.onclick=e=>{if(e.isTrusted){closePanel();capture(v);}};
+      mk('div','margin:10px 0;font-size:14px',list.length?'Hoặc xử lý toàn bộ từ URL':'Chưa tìm thấy URL video.',card);
       list.forEach((u, i) => {
         const b = mk('button', 'width:100%;text-align:left;font-size:14px;padding:10px;border:1px solid #888;border-radius:8px;background:#f4f4f4;color:#111;margin:4px 0;word-break:break-all', (i + 1) + '. ' + short(u), card);
         b.addEventListener('click', () => { closePanel(); make(v, u); });
