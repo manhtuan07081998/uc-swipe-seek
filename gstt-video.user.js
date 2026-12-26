@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GSTT Video • Tải và gửi
 // @namespace    tuan.gstt.video
-// @version      0.1.0
+// @version      0.1.1
 // @description  Nút DL riêng cho Firefox. Tải xong video rồi gửi tệp tới GSTT, xem phụ đề và lưu SRT.
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-video.user.js
@@ -340,6 +340,25 @@
     }
     if(!cfg().key) settings(x); else show(x);
   }
+  let anchor;
+  function position(r) {
+    const cc=document.getElementById('gstt2-btn');
+    if(cc!==anchor){
+      follow.disconnect();
+      anchor=cc;
+      if(cc) follow.observe(cc,{attributes:true,attributeFilter:['style','class']});
+    }
+    const rect=cc?.getBoundingClientRect();
+    const visible=rect?.width>0 && rect.height>0;
+    const left=visible ? rect.left+(rect.width-44)/2 : Math.min(innerWidth,r.right)-52;
+    const top=visible ? rect.top : Math.max(4,r.top+r.height*.28-22);
+    const below=(visible ? rect.bottom : top+44)+8;
+    // Only flip above CC when there is no room below it in the viewport.
+    const y=visible && below+42>innerHeight-4 ? top-50 : below;
+    button.style.left=Math.max(4,Math.min(innerWidth-48,left))+'px';
+    button.style.top=Math.max(4,Math.min(innerHeight-46,y))+'px';
+  }
+  const follow=new MutationObserver(tick);
   function tick(){
     for (const x of cached) if(!x.video.isConnected || srcOf(x.video)!==x.src) discard(x);
     const videos=[...document.querySelectorAll('video')].map(v=>({v,r:v.getBoundingClientRect()}))
@@ -362,11 +381,12 @@
     }
     button.textContent=busy?'…':'DL';
     button.onclick=e=>{e.stopPropagation();e.preventDefault();if(e.isTrusted) openVideo(busy?.video||v);};
-    button.style.left=Math.max(4,r.left+10)+'px';
-    button.style.top=Math.max(4,Math.min(innerHeight-48,r.top+r.height*.28-21))+'px';
+    position(r);
     if(button.parentNode!==host()) host().appendChild(button);
   }
   document.addEventListener('play',e=>{if(e.target.tagName==='VIDEO')lastPlayed=e.target;},true);
   if(window.top===window) GM_registerMenuCommand('GSTT Video · Cài đặt',()=>settings({}));
+  window.addEventListener('resize',tick);
+  document.addEventListener('fullscreenchange',tick);
   setInterval(tick,700);
 })();
