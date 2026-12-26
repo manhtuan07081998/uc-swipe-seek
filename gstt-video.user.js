@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GSTT Video • Tải và gửi
 // @namespace    tuan.gstt.video
-// @version      0.1.1
+// @version      0.1.2
 // @description  Nút DL riêng cho Firefox. Tải xong video rồi gửi tệp tới GSTT, xem phụ đề và lưu SRT.
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-video.user.js
@@ -22,7 +22,33 @@
   const TOO_BIG = 'Vượt giới hạn tải tạm ' + AUTO/MB + ' MiB. Chọn Tải xuống thiết bị rồi chọn tệp đã tải.';
   const wait = ms => new Promise(r => setTimeout(r,ms));
   const srcOf = v => v.currentSrc || v.src || '';
-  const cfg = () => GM_getValue('video_config', {server:'',key:'',lang:'ja',target:'vi'});
+  const defaults = {server:'',key:'',lang:'ja',target:'vi'};
+  function readConfig(name) {
+    const raw=GM_getValue(name,null);
+    try {
+      // Accept the object saved by versions 0.1.0 and 0.1.1 as well as JSON.
+      const value=typeof raw==='string'?JSON.parse(raw):raw;
+      if(value && typeof value==='object') return {...defaults,...value};
+    } catch {}
+    return null;
+  }
+  const cfg=()=>readConfig('video_config')||{...defaults};
+  function storeConfig(name,value) {
+    const text=JSON.stringify(value);
+    GM_setValue(name,text);
+    if(GM_getValue(name,null)!==text) throw Error('Tampermonkey chưa lưu được cấu hình. Kiểm tra quyền lưu của tiện ích.');
+  }
+  function normalize(input) {
+    const next={...input};
+    const address=next.server.trim();
+    let url;
+    try { url=new URL(address.includes('://')?address:'http://'+address); } catch {}
+    if(!url || !/^https?:$/.test(url.protocol)||url.username||url.password||url.search||url.hash||url.pathname!=='/'||!next.key)
+      throw Error('Kiểm tra địa chỉ và khóa.');
+    next.server=url.origin;
+    if(![next.lang,next.target].every(s=>/^[a-zA-Z0-9-]{1,16}$/.test(s))) throw Error('Kiểm tra mã ngôn ngữ.');
+    return next;
+  }
   const label = 'GSTT Video';
   const states = new WeakMap();
   let busy = null, view = null, panel, button, lastPlayed;
@@ -268,30 +294,52 @@
   }
   function settings(x) {
     const box=card(x,'GSTT Video · Cài đặt');
-    const c=cfg(),fields={};
-    progress(x,'Dùng địa chỉ và khóa GSTT hiện có. Chỉ kết nối máy chủ tin cậy trong mạng riêng.');
-    for(const [k,title] of [['server','Địa chỉ server, gồm http:// và cổng'],['key','Khóa GSTT'],['lang','Ngôn ngữ nguồn'],['target','Dịch sang']]) {
+    const draft=readConfig('video_draft');
+    const c=draft||cfg(),fields={};
+    const read=()=>Object.fromEntries(Object.entries(fields).map(([k,n])=>[k,n.value.trim()]));
+    function remember() {
+      try {
+        storeConfig('video_draft',read());
+        progress(x,'Đã nhớ bản nháp trên thiết bị. Bấm Lưu để sử dụng.');
+      } catch(e) {progress(x,message(e));}
+    }
+    progress(x,draft?'Đã khôi phục thông tin vừa nhập.':'Cài đặt lưu riêng trong Tampermonkey trên thiết bị này.');
+    for(const [k,title] of [['server','Địa chỉ server và cổng'],['key','Khóa GSTT'],['lang','Ngôn ngữ nguồn'],['target','Dịch sang']]) {
       const field=el(box,'label',title);
       const input=fields[k]=el(field,'input','');
       input.type=k==='key'?'password':'text';input.autocomplete='off';
       input.value=c[k]||'';
-      if(k==='server') input.placeholder='http://192.168.1.5:8765';
+      input.autocapitalize='none';input.spellcheck=false;
+      input.addEventListener('input',remember);
+      if(k==='server') input.placeholder='192.168.1.5:8765';
     }
-    action(box,'Kiểm tra và lưu',async()=>{
+    function save() {
+      const next=normalize(read());
+      storeConfig('video_config',next);
+      GM_setValue('video_draft','');
+      fields.server.value=next.server;
+      return next;
+    }
+    action(box,'Lưu và mở DL',()=>{
       try {
-        const next=Object.fromEntries(Object.entries(fields).map(([k,n])=>[k,n.value.trim()]));
-        const url=new URL(next.server);
-        if(!/^https?:$/.test(url.protocol)||url.username||url.password||url.search||url.hash||url.pathname!=='/'||!next.key) throw Error('Kiểm tra địa chỉ và khóa.');
-        next.server=url.origin;
-        if(![next.lang,next.target].every(s=>/^[a-zA-Z0-9-]{1,16}$/.test(s))) throw Error('Kiểm tra mã ngôn ngữ.');
+        save();
+        progress(x,'Đã lưu trên thiết bị.');
+        if(x.video) show(x);
+      } catch(e) {progress(x,message(e));}
+    },true);
+    action(box,'Lưu và kiểm tra kết nối',async()=>{
+      try {
+        const next=save();
+        progress(x,'Đã lưu. Đang kiểm tra kết nối…');
         if(!(await api(next,'/ping')).upload) throw Error('Cần GSTT Server v0.6 trở lên.');
         const {token}=await api(next,'/upload/start',{});
         await api(next,'/upload/'+token+'?cancel',{});
-        GM_setValue('video_config',next);
-        progress(x,'Kết nối thành công.');
-        if(view===x && x.video) show(x);
-      } catch(e) {progress(x,message(e));}
-    },true);
+        if(x.notice?.parentNode===box){progress(x,'Đã lưu. Kết nối thành công.');if(x.video) show(x);}
+      } catch(e) {if(x.notice?.parentNode===box) progress(x,message(e));}
+    });
+    if(cfg().key) action(box,'Khôi phục thông tin đã lưu',()=>{
+      GM_setValue('video_draft','');settings(x);
+    });
   }
   function redraw(x) {if(view===x) show(x);}
   function show(x) {
