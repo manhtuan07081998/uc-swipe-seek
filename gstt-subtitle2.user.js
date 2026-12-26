@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
-// @version      0.1
+// @version      0.4
 // @description  Bản độc lập: nút CC cố định bên phải video, chọn chữ Việt / song ngữ / gốc, lưu file .srt. Dùng chung server GSTT nhưng có cài đặt riêng
 // @match        *://*/*
 // @run-at       document-idle
@@ -78,7 +78,7 @@
       for (const [key, label, type] of FIELDS) {
         mk('div', 'margin:10px 0 4px', label, card);
         const i = mk('input', 'width:100%;box-sizing:border-box;font-size:17px;padding:8px;border:1px solid #888;border-radius:6px;background:#fff;color:#111', '', card);
-        i.type = 'text'; if (type === 'number') i.inputMode = 'decimal';
+        i.type = key === 'key' ? 'password' : 'text'; if (type === 'number') i.inputMode = 'decimal';
         i.value = now[key];
         i.addEventListener('input', () => {
           const v = i.value.trim();
@@ -96,8 +96,8 @@
       const c = cfg();
       if (!c.server || !c.key) return rej(new Error('Chưa cài địa chỉ server và khoá'));
       GM_xmlhttpRequest({
-        method, url: c.server.replace(/\/$/, '') + path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(c.key),
-        headers: { 'Content-Type': 'application/json' }, data: body ? JSON.stringify(body) : undefined, timeout: 30000,
+        method, url: c.server.replace(/\/$/, '') + path,
+        headers: { 'X-Key': c.key, 'Content-Type': 'application/json' }, data: body ? JSON.stringify(body) : undefined, timeout: 30000,
         onload: r => {
           let j = null; try { j = JSON.parse(r.responseText); } catch (e) { /* bỏ qua */ }
           if (r.status >= 200 && r.status < 300) res(j); else rej(new Error((j && j.error) || 'Lỗi ' + r.status));
@@ -113,32 +113,42 @@
     const list = [];
     const add = u => { if (/^https?:/i.test(u) && !list.includes(u)) list.push(u); };
     add(v.currentSrc || v.src || '');
-    const res = performance.getEntriesByType('resource').map(e => e.name);
+    for (const n of v.querySelectorAll('source[src]')) add(n.src);
+    const res = performance.getEntriesByType('resource').map(e => e.name).reverse();
     for (const u of res) if (/\.m3u8(\?|#|$)/i.test(u)) add(u);
     for (const u of res) if (/\.(mp4|webm|m4v|mkv)(\?|#|$)/i.test(u)) add(u);
-    return list.slice(0, 6);
+    return list.slice(0, 16);
   }
   const short = u => { try { const x = new URL(u); return x.host + x.pathname.slice(-40); } catch (e) { return u.slice(-50); } };
 
   // ---------- gắn phụ đề ----------
   const CUES = new WeakMap();
   const MODES = { vi: 'Chữ Việt', both: 'Song ngữ', orig: 'Chữ gốc' };
-  function cueText(c) {
-    const o = (c.o || '').trim(), t = (c.t || '').trim(), m = cfg().mode;
+  function cueText(c,m = cfg().mode) {
+    const o = (c.o || '').trim(), t = (c.t || '').trim();
     if (m === 'orig') return o || t;
     if (m === 'both') return o && t && o !== t ? o + '\n' + t : (t || o);
     return t || o;
+  }
+  const offsets = new WeakMap();
+  function shifted(v, c) {
+    const shift = offsets.get(v) || 0;
+    return [Math.max(0,c.s + shift), c.e + shift];
   }
   function attach(v, cues) {
     CUES.set(v, cues);
     let t = [...v.textTracks].find(x => x.label === 'Phụ đề GSTT 2');
     let fresh = false;
     if (!t) { t = v.addTextTrack('subtitles', 'Phụ đề GSTT 2', cfg().target || 'vi'); fresh = true; }
+    if (t.mode === 'disabled') { t.mode = 'showing'; fresh = true; }
     if (t.cues) for (const c of [...t.cues]) t.removeCue(c);
+    const mode = cfg().mode;
     for (const c of cues) {
-      const text = cueText(c);
+      const text = cueText(c,mode);
       if (!text) continue;
-      try { t.addCue(new VTTCue(c.s, Math.max(c.e, c.s + 0.5), text)); } catch (e) { /* bỏ qua cue lỗi */ }
+      const [s,e] = shifted(v,c);
+      if (e <= s) continue;
+      try { t.addCue(new VTTCue(s, e, text)); } catch (e) { /* bỏ qua cue lỗi */ }
     }
     if (fresh || t.mode !== 'hidden') t.mode = 'showing';
     let st = document.getElementById('gstt2-style');
@@ -157,7 +167,9 @@
     for (const c of cues) {
       const text = cueText(c);
       if (!text) continue;
-      out += (++n) + '\n' + ts(c.s) + ' --> ' + ts(Math.max(c.e, c.s + 0.5)) + '\n' + text + '\n\n';
+      const [s,e] = shifted(v,c);
+      if (e <= s) continue;
+      out += (++n) + '\n' + ts(s) + ' --> ' + ts(e) + '\n' + text + '\n\n';
     }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob(['\ufeff' + out], { type: 'application/x-subrip' }));
@@ -171,24 +183,47 @@
   const trackOf = v => [...v.textTracks].find(t => t.label === 'Phụ đề GSTT 2');
 
   const LABEL = { queued: 'Đang chờ tới lượt…', downloading: 'Đang tải âm thanh…', transcribing: 'Nhận dạng giọng nói', translating: 'Đang dịch' };
-  async function make(v, src) {
+  const active = new WeakMap();
+  const source = v => v.currentSrc || v.src || '';
+  async function make(v, src, refresh = false) {
     const c = cfg();
+    if (active.get(v)?.busy) return;
+    const token = { busy: true, source: source(v), src };
+    active.set(v, token);
+    const current = () => active.get(v) === token && source(v) === token.source;
+    const seek = () => {
+      if (current() && token.id) api('POST','/seek/'+token.id,{position:v.currentTime}).catch(()=>{});
+    };
+    v.addEventListener('seeked',seek);
     toast('Đang gửi tới server…', 0);
     try {
-      let j = await api('POST', '/job', { url: src, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
-      const id = j.id;
+      let j = await api('POST', '/job', { url: src, refresh, position: v.currentTime, referer: location.href, ua: navigator.userAgent, lang: c.lang, target: c.target });
+      const id = token.id = j.id;
+      let shown = 0;
       while (j.status !== 'done') {
+        if (!current()) return;
+        if (j.status === 'cancelled') throw new Error('Đã hủy');
         if (j.status === 'error') throw new Error(j.error || 'Server báo lỗi');
-        toast((LABEL[j.status] || j.status) + (j.status === 'transcribing' || j.status === 'translating' ? ' ' + j.progress + '%' : ''), 0);
-        await sleep(2000);
+        if (j.available && j.available !== shown) {
+          const part = await api('GET','/cues/'+id);
+          if (!current()) return;
+          attach(v,part.cues);
+          shown = part.cues.length;
+        }
+        const detail = j.parts ? ' · ' + j.parts + (j.total ? '/' + j.total : '') + ' đoạn · ' + shown + ' câu' : '';
+        const eta = j.eta ? ' · còn khoảng ' + j.eta + 's' : '';
+        toast((LABEL[j.status] || j.status) + detail + eta + (!detail && j.progress ? ' ' + j.progress + '%' : ''), 0);
+        await sleep(800);
         j = await api('GET', '/job/' + id);
       }
       const doc = await api('GET', '/cues/' + id);
+      if (!current()) return;
       attach(v, doc.cues);
       toast('Đã có phụ đề (' + doc.cues.length + ' câu)' + (j.warn ? ' - ' + j.warn : ''), 4000);
     } catch (e) {
+      if (!current()) return;
       toast('Lỗi: ' + e.message, 7000);
-    }
+    } finally { token.busy = false; token.id = null; v.removeEventListener('seeked',seek); }
   }
 
   function menu(v, t) {
@@ -199,15 +234,42 @@
       };
       btn(t.mode === 'showing' ? 'Ẩn phụ đề' : 'Hiện phụ đề', () => { t.mode = t.mode === 'showing' ? 'hidden' : 'showing'; closePanel(); });
       for (const m in MODES) btn(MODES[m], () => { GM_setValue(P + 'mode', m); attach(v, CUES.get(v) || []); closePanel(); }, cfg().mode === m);
-      btn('Lưu file .srt', () => { closePanel(); saveSrt(v); });
+      const delay = offsets.get(v) || 0;
+      const adjust = value => { offsets.set(v,value); attach(v,CUES.get(v)); menu(v,t); };
+      mk('div','margin:8px 0','Độ trễ phụ đề ' + delay.toFixed(1) + ' giây',card);
+      btn('Sớm hơn 0,5 giây',()=>adjust(delay-0.5));
+      btn('Muộn hơn 0,5 giây',()=>adjust(delay+0.5));
+      btn('Đặt lại thời gian',()=>adjust(0));
+      btn(active.get(v)?.busy ? 'Lưu phần đã có (.srt)' : 'Lưu file .srt', () => { closePanel(); saveSrt(v); });
+      if (!active.get(v)?.busy) btn('Tạo lại phụ đề, bỏ qua cache', () => {
+        closePanel();
+        const src = active.get(v)?.src;
+        if (src) make(v,src,true);
+      });
+      if (!active.get(v)?.busy) btn('Chọn lại nguồn', () => { closePanel(); choose(v); });
       btn('Cài đặt server', () => { closePanel(); settings(); });
     });
   }
   function onCC(v) {
     const c = cfg();
     if (!c.server || !c.key) { settings(); return; }
+    const job = active.get(v);
+    if (job && job.id) {
+      openPanel('Đang tạo phụ đề', (card, mk) => {
+        if (CUES.has(v)) {
+          const options = mk('button','width:100%;padding:12px;font-size:16px','Phụ đề đã có',card);
+          options.onclick = () => menu(v,trackOf(v));
+        }
+        const b = mk('button','width:100%;padding:12px;font-size:16px','Hủy tác vụ trên server',card);
+        b.onclick = () => { closePanel(); if (job.id) api('POST','/cancel/'+job.id,{}).catch(e=>toast(e.message,4000)); };
+      });
+      return;
+    }
     const t = trackOf(v);
-    if (t) { menu(v, t); return; }
+    if (t && CUES.has(v)) { menu(v, t); return; }
+    choose(v);
+  }
+  function choose(v) {
     const list = candidates(v);
     if (!list.length) { toast('Không tìm thấy địa chỉ nguồn video (có thể trang dùng DRM hoặc nguồn ẩn)', 6000); return; }
     if (list.length === 1) { make(v, list[0]); return; }
@@ -232,7 +294,6 @@
     return best;
   }
   function tick() {
-    if (panel) return;
     const v = bigVideo();
     if (!v) { if (btn) btn.remove(); return; }
     if (!btn) {
@@ -242,6 +303,14 @@
       btn.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); if (cur) onCC(cur); });
     }
     cur = v;
+    const a = active.get(v);
+    if (a && a.source !== source(v)) {
+      closePanel(); active.delete(v); CUES.delete(v); offsets.delete(v);
+      const t = trackOf(v);
+      if (t) t.mode = 'disabled';
+      toast('Video đã thay đổi', 1600);
+    }
+    if (panel) return;
     const r = v.getBoundingClientRect();
     btn.style.left = Math.min(innerWidth - 52, r.right - 52) + 'px';
     btn.style.top = Math.max(4, r.top + r.height * 0.28 - 22) + 'px';
