@@ -4,7 +4,7 @@
 // @homepageURL  https://github.com/manhtuan07081998/uc-swipe-seek
 // @updateURL    https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
 // @downloadURL  https://raw.githubusercontent.com/manhtuan07081998/uc-swipe-seek/main/gstt-subtitle2.user.js
-// @version      0.5
+// @version      0.5.1
 // @description  Bản độc lập: nút CC cố định bên phải video, chọn chữ Việt / song ngữ / gốc, lưu file .srt. Dùng chung server GSTT nhưng có cài đặt riêng
 // @match        *://*/*
 // @run-at       document-idle
@@ -192,45 +192,91 @@
     if (v.paused || v.readyState < 2 || v.playbackRate !== 1) {
       toast('Phát video ở tốc độ 1× trước khi lấy tiếng.', 4000); return;
     }
-    const start = v.currentTime, original = source(v);
-    let stream, recorder, timer, cancelled = false;
+    const captureStream = v.captureStream || v.mozCaptureStream || v.mozCaptureStreamUntilEnded;
+    if (v.mediaKeys) return toast('A1 · Video được bảo vệ. Không thể thu tiếng.',6000);
+    if (typeof captureStream !== 'function') return toast('A2 · Firefox không có API lấy tiếng video. Chọn nguồn URL.',6500);
+    if (typeof MediaRecorder !== 'function' || typeof MediaStream !== 'function')
+      return toast('A3 · Trình duyệt thiếu MediaRecorder hoặc MediaStream.',6000);
+    const original = source(v);
+    let stream, recorder, timer, start, cancelled = false, closed = false;
     const pieces = [];
     const cleanup = () => {
+      closed = true;
       clearTimeout(timer);
       recordings.delete(v);
       for (const name of ['seeking','ratechange','emptied','waiting']) v.removeEventListener(name,abort);
       for (const name of ['pause','ended']) v.removeEventListener(name,finish);
       stream?.getTracks().forEach(t=>t.stop());
     };
-    const finish = () => { if (recorder?.state === 'recording') recorder.stop(); };
-    const abort = () => { cancelled = true; finish(); };
-    try {
-      const type = ['audio/ogg;codecs=opus','audio/webm;codecs=opus'].find(t=>MediaRecorder.isTypeSupported(t));
-      if (!type || v.mediaKeys) throw Error();
-      stream = (v.captureStream || v.mozCaptureStream).call(v);
-      const audio = stream.getAudioTracks().filter(t=>t.readyState==='live' && !t.muted);
-      if (!audio.length) throw Error();
-      recorder = new MediaRecorder(new MediaStream(audio),{mimeType:type,audioBitsPerSecond:64000});
-      recorder.ondataavailable = e => { if (e.data.size) pieces.push(e.data); };
-      recorder.onerror = abort;
-      recorder.onstop = () => {
-        cleanup();
-        const blob = new Blob(pieces,{type});
-        if (cancelled || source(v)!==original || v.currentTime-start<1 || blob.size<500) {
-          toast('Đoạn thu bị gián đoạn hoặc không có tiếng. Chưa gửi dữ liệu.',4000); return;
-        }
-        make(v,null,false,{blob,start});
-      };
-      recorder.start();
-      recordings.set(v,{finish,abort});
-      for (const name of ['seeking','ratechange','emptied','waiting']) v.addEventListener(name,abort);
-      for (const name of ['pause','ended']) v.addEventListener(name,finish);
-      timer=setTimeout(finish,45000);
-      toast('Đang lấy tiếng tối đa 45 giây. Bấm CC để dừng hoặc hủy.',4000);
-    } catch {
+    const fail = message => {
+      if (closed) return;
       cleanup();
-      toast('Firefox hoặc nguồn này không cho lấy tiếng trực tiếp. Chọn nguồn khác.',5000);
+      toast(message,7000);
+    };
+    const finish = () => {
+      if (!recorder) return fail('Đã dừng chờ tiếng. Chưa gửi dữ liệu.');
+      if (recorder.state === 'recording') recorder.stop();
+    };
+    const abort = () => { cancelled = true; finish(); };
+    const errorLabel = e => ['SecurityError','NotAllowedError'].includes(e?.name)
+      ? 'A4 · Trình duyệt từ chối thu tiếng từ nguồn này.'
+      : 'A5 · Không mở được luồng tiếng ('+(e?.name || 'lỗi trình duyệt')+').';
+    // Create the stream inside the trusted click. Firefox may add/unmute tracks later.
+    try { stream = captureStream.call(v); }
+    catch (e) { toast(errorLabel(e),7000); return; }
+    if (!stream) return toast('A5 · Firefox không trả về luồng video.',6000);
+    recordings.set(v,{finish,abort});
+    for (const name of ['seeking','ratechange','emptied']) v.addEventListener(name,abort);
+    for (const name of ['pause','ended']) v.addEventListener(name,finish);
+    const deadline = Date.now()+5000;
+    function ready() {
+      if (closed) return;
+      if (source(v)!==original || v.paused || v.playbackRate!==1) return abort();
+      try {
+        const tracks = stream.getAudioTracks().filter(t=>t.readyState==='live');
+        const track = tracks.find(t=>!t.muted && t.enabled!==false);
+        if (!track || v.readyState<2) {
+          if (Date.now()>=deadline) return fail(tracks.length
+            ? 'A7 · Luồng tiếng vẫn bị tắt hoặc chưa sẵn sàng sau 5 giây. Chọn nguồn URL khác.'
+            : 'A6 · Không tìm thấy luồng tiếng sau 5 giây. Chọn nguồn có âm thanh.');
+          timer=setTimeout(ready,100);
+          return;
+        }
+        const audio=new MediaStream([track]);
+        let last;
+        for (const mimeType of ['audio/ogg;codecs=opus','audio/webm;codecs=opus','audio/ogg','audio/webm','']) {
+          try {
+            if (mimeType && MediaRecorder.isTypeSupported && !MediaRecorder.isTypeSupported(mimeType)) continue;
+            const candidate=new MediaRecorder(audio,mimeType ? {mimeType} : {});
+            if (candidate.mimeType && !/^audio\/(ogg|webm)/i.test(candidate.mimeType)) continue;
+            candidate.start();
+            recorder=candidate;
+            break;
+          } catch(e) {
+            if (['SecurityError','NotAllowedError'].includes(e?.name)) throw e;
+            last=e;
+          }
+        }
+        if (!recorder) return fail('A8 · Không ghi được Ogg/WebM ('+(last?.name || 'thiếu bộ mã hóa')+').');
+        start=v.currentTime;
+        v.addEventListener('waiting',abort);
+        recorder.ondataavailable=e=>{ if(e.data.size) pieces.push(e.data); };
+        recorder.onerror=e=>fail(errorLabel(e.error || e));
+        recorder.onstop=()=>{
+          if (closed) return;
+          cleanup();
+          const blob=new Blob(pieces,{type:recorder.mimeType || pieces[0]?.type || ''});
+          if (cancelled || source(v)!==original || v.currentTime-start<1 || blob.size<500) {
+            toast('Đoạn thu bị gián đoạn hoặc quá ngắn. Chưa gửi dữ liệu.',4000); return;
+          }
+          make(v,null,false,{blob,start});
+        };
+        timer=setTimeout(finish,45000);
+        toast('Đang lấy tiếng tối đa 45 giây. Bấm CC để dừng hoặc hủy.',4000);
+      } catch(e) { fail(errorLabel(e)); }
     }
+    toast('Đang chờ luồng tiếng từ Firefox…',0);
+    ready();
   }
 
   async function make(v, src, refresh = false, clip = null) {
